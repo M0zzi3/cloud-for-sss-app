@@ -1,14 +1,17 @@
 import os
+import re
 import socket
 from pathlib import Path
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import FastAPI, HTTPException, Request, status
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+PRESIGNED_URL_TTL_SECONDS = 300  # 5 minutes
 
 app = FastAPI(title="Cloud for SSS File Browser", version="1.0.0")
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
@@ -75,3 +78,66 @@ def list_files(request: Request) -> HTMLResponse:
             "hostname": socket.gethostname(),
         },
     )
+
+
+def _safe_disposition_filename(raw_name: str) -> str:
+    base = os.path.basename(raw_name.strip())
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", base)
+    return cleaned or "download"
+
+
+@app.get("/download/{file_id}")
+def download_file(file_id: str) -> RedirectResponse:
+    cfg = _get_config()
+    if not cfg["uploads_bucket"]:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Server misconfiguration: UPLOADS_BUCKET is not set.",
+        )
+
+    dynamodb = boto3.resource("dynamodb", region_name=cfg["region"])
+    table = dynamodb.Table(cfg["ddb_table"])
+
+    try:
+        response = table.get_item(Key={"file_id": file_id})
+    except (BotoCoreError, ClientError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to look up file metadata in DynamoDB: {exc}",
+        ) from exc
+
+    item = response.get("Item")
+    if not item or not item.get("s3_key"):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="File not found.",
+        )
+
+    safe_filename = _safe_disposition_filename(item.get("filename", "download"))
+    s3 = boto3.client(
+        "s3",
+        region_name=cfg["region"],
+        endpoint_url=f"https://s3.{cfg['region']}.amazonaws.com",
+        config=Config(
+            signature_version="s3v4",
+            s3={"addressing_style": "virtual"},
+        ),
+    )
+
+    try:
+        presigned_url = s3.generate_presigned_url(
+            ClientMethod="get_object",
+            Params={
+                "Bucket": cfg["uploads_bucket"],
+                "Key": item["s3_key"],
+                "ResponseContentDisposition": f'attachment; filename="{safe_filename}"',
+            },
+            ExpiresIn=PRESIGNED_URL_TTL_SECONDS,
+        )
+    except (BotoCoreError, ClientError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed to generate S3 pre-signed download URL: {exc}",
+        ) from exc
+
+    return RedirectResponse(url=presigned_url, status_code=status.HTTP_302_FOUND)
