@@ -91,6 +91,8 @@ def test_upload_compensates_s3_when_dynamodb_fails(aws_mocks, monkeypatch):
         files={"file": ("orphan.txt", b"rollback test", "text/plain")},
     )
     assert resp.status_code == 502
+    assert resp.json()["detail"] == "Failed to save file metadata."
+    assert "non-existent-table" not in resp.json()["detail"]
 
     # Confirm the S3 bucket has zero orphaned objects
     listed = aws_mocks["s3"].list_objects_v2(Bucket=aws_mocks["bucket"])
