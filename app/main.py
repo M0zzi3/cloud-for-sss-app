@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 import socket
@@ -9,6 +10,8 @@ from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
+
+logger = logging.getLogger(__name__)
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 PRESIGNED_URL_TTL_SECONDS = 300  # 5 minutes
@@ -60,9 +63,10 @@ def list_files(request: Request) -> HTMLResponse:
             response = table.scan(ExclusiveStartKey=response["LastEvaluatedKey"])
             items.extend(response.get("Items", []))
     except (BotoCoreError, ClientError) as exc:
+        logger.exception("Failed to list files from DynamoDB")
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to query DynamoDB: {exc}",
+            detail="Failed to load file listing.",
         ) from exc
 
     items.sort(key=lambda x: x.get("uploaded_at", ""), reverse=True)
@@ -101,9 +105,10 @@ def download_file(file_id: str) -> RedirectResponse:
     try:
         response = table.get_item(Key={"file_id": file_id})
     except (BotoCoreError, ClientError) as exc:
+        logger.exception("Failed to look up file metadata in DynamoDB (file_id=%s)", file_id)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to look up file metadata in DynamoDB: {exc}",
+            detail="Failed to look up file metadata.",
         ) from exc
 
     item = response.get("Item")
@@ -135,9 +140,10 @@ def download_file(file_id: str) -> RedirectResponse:
             ExpiresIn=PRESIGNED_URL_TTL_SECONDS,
         )
     except (BotoCoreError, ClientError) as exc:
+        logger.exception("Failed to generate S3 pre-signed download URL (file_id=%s)", file_id)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to generate S3 pre-signed download URL: {exc}",
+            detail="Failed to generate download link.",
         ) from exc
 
     return RedirectResponse(url=presigned_url, status_code=status.HTTP_302_FOUND)

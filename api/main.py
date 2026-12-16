@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 import uuid
@@ -7,6 +8,8 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, status
 from mangum import Mangum
+
+logger = logging.getLogger(__name__)
 
 MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB (safe under Lambda 6 MB sync limit)
 
@@ -86,9 +89,10 @@ async def upload_file(
             ContentType=content_type,
         )
     except (BotoCoreError, ClientError) as exc:
+        logger.exception("Failed to store uploaded file in S3 (key=%s)", s3_key)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to store file in S3: {exc}",
+            detail="Failed to store uploaded file.",
         ) from exc
 
     # 2. Record metadata in DynamoDB (with compensating S3 delete on failure)
@@ -106,13 +110,14 @@ async def upload_file(
     try:
         table.put_item(Item=record)
     except (BotoCoreError, ClientError) as exc:
+        logger.exception("Failed to save file metadata to DynamoDB (file_id=%s)", file_id)
         try:
             s3.delete_object(Bucket=cfg["uploads_bucket"], Key=s3_key)
         except (BotoCoreError, ClientError):
-            pass
+            logger.exception("Compensating S3 delete failed (key=%s)", s3_key)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to save metadata to DynamoDB: {exc}",
+            detail="Failed to save file metadata.",
         ) from exc
 
     return record
