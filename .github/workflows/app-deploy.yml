@@ -1,0 +1,225 @@
+name: "Pipeline 2 — App CI/CD (Test, Package & App-Only Rollout)"
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: cloud-for-sss-app-prod
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Automated Test Suite (pytest + moto)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout app repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12 (matches AWS Lambda runtime)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: |
+            requirements-dev.txt
+            api/requirements.txt
+            app/requirements.txt
+
+      - name: Install test and application dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Run pytest unit & integration tests (hard gate)
+        run: pytest -v
+
+  deploy:
+    name: Package Artifacts, Update SSM & App-Only Rollout
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout app repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12 for Lambda-compatible packaging
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Package api.zip (Lambda) and app.tar.gz (EC2)
+        id: pkg
+        run: |
+          APP_VERSION="sha-${GITHUB_SHA::7}"
+          echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+
+          mkdir -p build/api-pkg/api dist
+          pip install --quiet --target build/api-pkg -r api/requirements.txt
+          cp api/main.py build/api-pkg/api/main.py
+          (cd build/api-pkg && zip -qr ../../dist/api.zip .)
+
+          tar --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' \
+            -czf dist/app.tar.gz app
+
+          ls -lh dist/
+
+      - name: Configure AWS credentials via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Resolve dynamic artifact & SSM coordinates
+        id: coords
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          ARTIFACTS_BUCKET="${ARTIFACTS_BUCKET_VAR:-cloud-for-sss-artifacts-${ACCOUNT_ID}}"
+          SSM_VERSION_PARAM="${SSM_VERSION_PARAM_VAR:-/cloud-for-sss/active-app-version}"
+          echo "artifacts_bucket=${ARTIFACTS_BUCKET}" >> "$GITHUB_OUTPUT"
+          echo "ssm_version_param=${SSM_VERSION_PARAM}" >> "$GITHUB_OUTPUT"
+        env:
+          ARTIFACTS_BUCKET_VAR: ${{ vars.ARTIFACTS_BUCKET }}
+          SSM_VERSION_PARAM_VAR: ${{ vars.SSM_VERSION_PARAM }}
+
+      - name: Upload versioned artifacts to S3 & update SSM pointer
+        run: |
+          APP_VERSION="${{ steps.pkg.outputs.app_version }}"
+          BUCKET="${{ steps.coords.outputs.artifacts_bucket }}"
+          SSM_PARAM="${{ steps.coords.outputs.ssm_version_param }}"
+
+          aws s3 cp dist/api.zip "s3://${BUCKET}/releases/${APP_VERSION}/api.zip" \
+            --region "${{ vars.AWS_REGION }}"
+          aws s3 cp dist/app.tar.gz "s3://${BUCKET}/releases/${APP_VERSION}/app.tar.gz" \
+            --region "${{ vars.AWS_REGION }}"
+
+          aws ssm put-parameter \
+            --name "${SSM_PARAM}" \
+            --type String \
+            --value "${APP_VERSION}" \
+            --overwrite \
+            --region "${{ vars.AWS_REGION }}"
+
+      - name: App-only rollout — Update Serverless API (AWS Lambda)
+        id: lambda_rollout
+        run: |
+          APP_VERSION="${{ steps.pkg.outputs.app_version }}"
+          BUCKET="${{ steps.coords.outputs.artifacts_bucket }}"
+          FN_NAME="cloud-for-sss-api"
+
+          if ! aws lambda get-function --function-name "${FN_NAME}" --region "${{ vars.AWS_REGION }}" >/dev/null 2>&1; then
+            echo "Lambda function ${FN_NAME} does not exist yet (Day-0 bootstrap). Artifacts published; skipping live rollout."
+            echo "status=skipped (not yet provisioned)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          aws lambda update-function-code \
+            --function-name "${FN_NAME}" \
+            --s3-bucket "${BUCKET}" \
+            --s3-key "releases/${APP_VERSION}/api.zip" \
+            --region "${{ vars.AWS_REGION }}" >/dev/null
+
+          aws lambda wait function-updated-v2 \
+            --function-name "${FN_NAME}" \
+            --region "${{ vars.AWS_REGION }}"
+
+          CURRENT_ENV=$(aws lambda get-function-configuration \
+            --function-name "${FN_NAME}" \
+            --region "${{ vars.AWS_REGION }}" \
+            --query 'Environment.Variables' \
+            --output json)
+
+          UPDATED_ENV=$(python3 -c '
+          import json, os, sys
+          env = json.loads(sys.argv[1])
+          env["APP_VERSION"] = sys.argv[2]
+          print(json.dumps({"Variables": env}))
+          ' "${CURRENT_ENV}" "${APP_VERSION}")
+
+          aws lambda update-function-configuration \
+            --function-name "${FN_NAME}" \
+            --environment "${UPDATED_ENV}" \
+            --region "${{ vars.AWS_REGION }}" >/dev/null
+
+          aws lambda wait function-updated-v2 \
+            --function-name "${FN_NAME}" \
+            --region "${{ vars.AWS_REGION }}"
+
+          FN_ARN=$(aws lambda get-function \
+            --function-name "${FN_NAME}" \
+            --region "${{ vars.AWS_REGION }}" \
+            --query 'Configuration.FunctionArn' \
+            --output text)
+
+          aws lambda tag-resource \
+            --resource "${FN_ARN}" \
+            --tags "AppVersion=${APP_VERSION}" \
+            --region "${{ vars.AWS_REGION }}"
+
+          echo "status=updated to ${APP_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Check for running APP EC2 instances
+        id: ec2_check
+        run: |
+          IDS=$(aws ec2 describe-instances \
+            --region "${{ vars.AWS_REGION }}" \
+            --filters "Name=tag:Project,Values=cloud-for-sss" "Name=tag:Role,Values=app-server" "Name=instance-state-name,Values=running" \
+            --query "Reservations[].Instances[].InstanceId" \
+            --output text)
+          if [ -n "${IDS}" ]; then
+            echo "Found running APP instances: ${IDS}"
+            echo "has_ec2=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No running APP EC2 instances found (Day-0 or torn down). Skipping EC2 rollout."
+            echo "has_ec2=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout Ansible role from infra repo (app-only config refresh)
+        if: steps.ec2_check.outputs.has_ec2 == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/cloud-for-sss-infra
+          ref: main
+          path: _infra_ansible
+          sparse-checkout: |
+            ansible
+
+      - name: Install Session Manager Plugin & Ansible for in-place EC2 rollout
+        if: steps.ec2_check.outputs.has_ec2 == 'true'
+        run: |
+          curl -fsSL "https://s3.amazonaws.com/session-manager-downloads/plugin/latest/ubuntu_64bit/session-manager-plugin.deb" -o /tmp/session-manager-plugin.deb
+          sudo dpkg -i /tmp/session-manager-plugin.deb
+          rm -f /tmp/session-manager-plugin.deb
+          pip install --quiet ansible-core boto3 botocore
+          ansible-galaxy collection install -r _infra_ansible/ansible/requirements.yml
+
+      - name: App-only rollout — Refresh Compute APP on EC2 via Keyless SSM Ansible
+        if: steps.ec2_check.outputs.has_ec2 == 'true'
+        working-directory: _infra_ansible/ansible
+        env:
+          AWS_DEFAULT_REGION: ${{ vars.AWS_REGION }}
+          ARTIFACTS_BUCKET: ${{ steps.coords.outputs.artifacts_bucket }}
+        run: ansible-playbook -i inventory.aws_ec2.yml playbook.yml
+
+      - name: Publish application rollout summary
+        run: |
+          APP_VERSION="${{ steps.pkg.outputs.app_version }}"
+          {
+            echo "## Application Deployment Complete"
+            echo "- **Release Version:** \`${APP_VERSION}\`"
+            echo "- **Artifacts:** \`s3://${{ steps.coords.outputs.artifacts_bucket }}/releases/${APP_VERSION}/\` (\`api.zip\`, \`app.tar.gz\`)"
+            echo "- **SSM Pointer:** \`${{ steps.coords.outputs.ssm_version_param }}\` -> \`${APP_VERSION}\`"
+            echo "- **Serverless API (Lambda):** ${{ steps.lambda_rollout.outputs.status }}"
+            echo "- **Compute APP (EC2):** $([ '${{ steps.ec2_check.outputs.has_ec2 }}' = 'true' ] && echo "updated via keyless Ansible SSM" || echo "skipped (no running instances)")"
+          } >> "$GITHUB_STEP_SUMMARY"
