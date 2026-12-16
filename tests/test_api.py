@@ -57,6 +57,31 @@ def test_upload_empty_file_returns_400(aws_mocks):
     assert resp.status_code == 400
 
 
+def test_upload_oversized_file_returns_413(aws_mocks):
+    oversized = b"x" * (5 * 1024 * 1024 + 1)
+    resp = client.post(
+        "/upload",
+        data={"filename": "huge.bin", "description": "Too large"},
+        files={"file": ("huge.bin", oversized, "application/octet-stream")},
+    )
+    assert resp.status_code == 413
+    listed = aws_mocks["s3"].list_objects_v2(Bucket=aws_mocks["bucket"])
+    assert listed.get("KeyCount", 0) == 0
+
+
+def test_upload_sanitizes_path_traversal_filename(aws_mocks):
+    resp = client.post(
+        "/upload",
+        data={"filename": "../../etc/evil file!.txt", "description": "Traversal check"},
+        files={"file": ("evil.txt", b"safe content", "text/plain")},
+    )
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["filename"] == "evil_file_.txt"
+    assert body["s3_key"] == f"uploads/{body['file_id']}/evil_file_.txt"
+    assert ".." not in body["s3_key"]
+
+
 def test_upload_compensates_s3_when_dynamodb_fails(aws_mocks, monkeypatch):
     monkeypatch.setenv("DDB_TABLE", "non-existent-table")
 
